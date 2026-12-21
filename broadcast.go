@@ -44,6 +44,9 @@ func (cli *Client) getBroadcastListParticipants(ctx context.Context, jid types.J
 	return list, nil
 }
 
+// bitamin patch: the server rejects (400) a status sent to mixed LID and phone
+// recipients, and whatsmeow always adds our own phone number, so every
+// recipient is sent as a phone number and LIDs without a mapping are dropped
 func (cli *Client) getStatusBroadcastRecipients(ctx context.Context) ([]types.JID, error) {
 	statusPrivacyOptions, err := cli.GetStatusPrivacy(ctx)
 	if err != nil {
@@ -51,8 +54,7 @@ func (cli *Client) getStatusBroadcastRecipients(ctx context.Context) ([]types.JI
 	}
 	statusPrivacy := statusPrivacyOptions[0]
 	if statusPrivacy.Type == types.StatusPrivacyTypeWhitelist {
-		// Whitelist mode, just return the list
-		return statusPrivacy.List, nil
+		return cli.statusRecipientsToPN(ctx, statusPrivacy.List, nil), nil
 	}
 
 	// Blacklist or all contacts mode. Find all contacts from database, then filter them appropriately.
@@ -61,25 +63,64 @@ func (cli *Client) getStatusBroadcastRecipients(ctx context.Context) ([]types.JI
 		return nil, fmt.Errorf("failed to get contact list from db: %w", err)
 	}
 
+	// exclusions are matched as phone numbers; unmapped ones stay as LIDs
 	blacklist := make(map[types.JID]struct{})
 	if statusPrivacy.Type == types.StatusPrivacyTypeBlacklist {
 		for _, jid := range statusPrivacy.List {
+			if pn, ok := cli.statusJIDToPN(ctx, jid); ok {
+				jid = pn
+			}
 			blacklist[jid] = struct{}{}
 		}
 	}
 
 	var contactsArray []types.JID
 	for jid, contact := range contacts {
-		_, isBlacklisted := blacklist[jid]
-		if isBlacklisted {
-			continue
-		}
 		// TODO should there be a better way to separate contacts and found push names in the db?
 		if len(contact.FullName) > 0 {
 			contactsArray = append(contactsArray, jid)
 		}
 	}
-	return contactsArray, nil
+	return cli.statusRecipientsToPN(ctx, contactsArray, blacklist), nil
+}
+
+// phone numbers only, unmapped LIDs dropped, excluded and duplicates skipped
+func (cli *Client) statusRecipientsToPN(ctx context.Context, list []types.JID, blacklist map[types.JID]struct{}) []types.JID {
+	recipients := make([]types.JID, 0, len(list))
+	seen := make(map[types.JID]struct{}, len(list))
+	var dropped int
+	for _, jid := range list {
+		pn, ok := cli.statusJIDToPN(ctx, jid)
+		if !ok {
+			dropped++
+			continue
+		}
+		if _, isBlacklisted := blacklist[pn]; isBlacklisted {
+			continue
+		}
+		if _, isSeen := seen[pn]; isSeen {
+			continue
+		}
+		seen[pn] = struct{}{}
+		recipients = append(recipients, pn)
+	}
+	if dropped > 0 {
+		cli.Log.Warnf("Status recipients: dropped %d of %d with no phone number mapping", dropped, len(list))
+	}
+	return recipients
+}
+
+// LID to phone number; phone numbers pass through
+func (cli *Client) statusJIDToPN(ctx context.Context, jid types.JID) (types.JID, bool) {
+	jid = jid.ToNonAD()
+	if jid.Server != types.HiddenUserServer {
+		return jid, true
+	}
+	pn, err := cli.Store.LIDs.GetPNForLID(ctx, jid)
+	if err != nil || pn.IsEmpty() {
+		return types.JID{}, false
+	}
+	return pn.ToNonAD(), true
 }
 
 var DefaultStatusPrivacy = []types.StatusPrivacy{{
