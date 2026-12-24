@@ -17,4 +17,12 @@ WhatsApp rejects a status sent to a mix of `@lid` and phone-number recipients wi
 
 Upstream alternative: tulir/whatsmeow#1294 (open, unreviewed) sends everything as LIDs instead.
 
-To drop this copy: once upstream fixes #1293, bump whatsmeow, then remove `third_party/whatsmeow`, the `replace` line in `go.mod` and `COPY third_party` in `Containerfile`.
+## prekeys.go: prekeys requested by LID
+
+WhatsApp rejects a whole prekey request with `400: bad-request` when any device in it is addressed by phone number. Devices without a session then got no keys (`can't encrypt message for device: no signal session established`), so a status sent from a newly linked phone reached almost nobody.
+
+`fetchPreKeys` now requests devices by LID when it is known, and the rest (no LID, `@hosted`) in a separate request, so they can't fail the others. It covers sends and retry receipts. Devices with no known LID still get no keys.
+
+Upstream: tulir/whatsmeow#1394 (open) does the same for sends only.
+
+To drop this copy: once upstream fixes #1293 and #1394, bump whatsmeow, then remove `third_party/whatsmeow`, the `replace` line in `go.mod` and `COPY third_party` in `Containerfile`.

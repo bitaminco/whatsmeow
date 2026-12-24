@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"time"
 
 	"go.mau.fi/libsignal/ecc"
@@ -121,7 +122,57 @@ type preKeyResp struct {
 	err    error
 }
 
+// bitamin patch: the server rejects (400) a whole prekey request when any device in it is
+// addressed by phone number, so devices are requested by LID when it is known, and the rest
+// separately. The response is keyed by the JIDs given; it only errors when nothing was fetched
 func (cli *Client) fetchPreKeys(ctx context.Context, users []types.JID) (map[types.JID]preKeyResp, error) {
+	lidMappings, err := cli.Store.LIDs.GetManyLIDsForPNs(ctx, users)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch LID mappings: %w", err)
+	}
+	var lidUsers, otherUsers []types.JID
+	identities := make(map[types.JID]types.JID, len(users))
+	for _, user := range users {
+		identity := user
+		if lid := lidMappings[user]; !lid.IsEmpty() {
+			identity = lid
+		}
+		identities[user] = identity
+		if identity.Server == types.HiddenUserServer {
+			lidUsers = append(lidUsers, identity)
+		} else {
+			otherUsers = append(otherUsers, identity)
+		}
+	}
+
+	respData := make(map[types.JID]preKeyResp, len(users))
+	var fetched bool
+	var lastErr error
+	for _, group := range [][]types.JID{lidUsers, otherUsers} {
+		if len(group) == 0 {
+			continue
+		}
+		groupData, err := cli.requestPreKeys(ctx, group)
+		if err != nil {
+			lastErr = err
+			for _, identity := range group {
+				respData[identity] = preKeyResp{err: err}
+			}
+			continue
+		}
+		fetched = true
+		maps.Copy(respData, groupData)
+	}
+	if !fetched && lastErr != nil {
+		return nil, lastErr
+	}
+	for user, identity := range identities {
+		respData[user] = respData[identity]
+	}
+	return respData, nil
+}
+
+func (cli *Client) requestPreKeys(ctx context.Context, users []types.JID) (map[types.JID]preKeyResp, error) {
 	requests := make([]waBinary.Node, len(users))
 	for i, user := range users {
 		requests[i].Tag = "user"
